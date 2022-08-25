@@ -6,7 +6,7 @@ Required properties:
 
 Example:
 
-mcu_mic_codec: audio_codec {
-	status = "okay";
+mcu_mic_codec: mcu-mic-codec {
+	status = "ok";
 	compatible = "google,mcu_mic_codec";
 };

@@ -5,7 +5,7 @@
  * Currently it's only a stub: it does not actually communicate with the MCU
  * yet, that will be added later when the communication lib is available.
  *
- * Copyright 2020 Google LLC
+ * Copyright 2022 Google LLC
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 and
@@ -97,11 +97,9 @@ static int dmic_mcu_input_gain_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
-	dev_info(component->dev, "Called dmic_mcu_input_gain_get\n");
-
 	ucontrol->value.integer.value[0] = codec_data->gain;
-
-	dev_info(component->dev, "mcu_input_gain: %d\n", codec_data->gain);
+	dev_dbg(component->dev, "%s: mcu_input_gain: %d\n",
+		__func__, codec_data->gain);
 
 	return 0;
 }
@@ -118,22 +116,22 @@ static int dmic_mcu_input_gain_put(struct snd_kcontrol *kcontrol,
 	int value = ucontrol->value.integer.value[0];
 	int ret;
 
-	dev_info(component->dev, "Called dmic_mcu_input_gain_put\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 
 	if (value < 0 || value > 63) {
-		dev_info(component->dev,
-			 "Invalid value: %d, it must be between 0 and 63\n",
-			 value);
+		dev_err(component->dev,
+			"Invalid value: %d, it must be between 0 and 63\n",
+			value);
 		return -EINVAL;
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_GAIN, value);
-	if (ret != 0) {
+	if (ret != 0)
 		return ret;
-	}
 
 	codec_data->gain = value;
-	dev_info(component->dev, "new mcu_input_gain: %d\n", codec_data->gain);
+	dev_dbg(component->dev, "%s: new mcu_input_gain: %d\n",
+		__func__, codec_data->gain);
 
 	return 0;
 }
@@ -148,12 +146,10 @@ static int dmic_mcu_channel_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
-	dev_info(component->dev, "Called dmic_mcu_channel_get\n");
-
 	ucontrol->value.integer.value[0] = codec_data->channel;
-
-	dev_info(component->dev, "mcu_mic_channel: %d (%s)\n", codec_data->channel,
-		 mcu_dmic_channel_enum_texts[codec_data->channel]);
+	dev_dbg(component->dev, "%s: mcu_mic_channel: %d (%s)\n",
+		__func__, codec_data->channel,
+		mcu_dmic_channel_enum_texts[codec_data->channel]);
 
 	return 0;
 }
@@ -170,26 +166,25 @@ static int dmic_mcu_channel_put(struct snd_kcontrol *kcontrol,
 	int value = ucontrol->value.integer.value[0];
 	int ret;
 
-	dev_info(component->dev, "Called dmic_mcu_channel_put\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 
 	if (value != DMIC_MCU_CHANNEL_LEFT &&
 		value != DMIC_MCU_CHANNEL_RIGHT &&
 	 	value != DMIC_MCU_CHANNEL_FALSE_STEREO) {
-		dev_info(component->dev,
-			 "Invalid value: %d, it must be Left, Right or 'False Stereo'.\n",
-			 value);
+		dev_err(component->dev,
+			"Invalid value: %d, it must be Left, Right or 'False Stereo'.\n",
+			value);
 		return -EINVAL;
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_CHANNEL, value);
-	if (ret != 0) {
+	if (ret != 0)
 		return ret;
-	}
 
 	codec_data->channel = value;
-	dev_info(component->dev, "new mcu_mic_channel: %d (%s)\n",
-		 codec_data->channel,
-		 mcu_dmic_channel_enum_texts[codec_data->channel]);
+	dev_dbg(component->dev, "%s: new mcu_mic_channel: %d (%s)\n",
+		__func__, codec_data->channel,
+		mcu_dmic_channel_enum_texts[codec_data->channel]);
 
 	return 0;
 }
@@ -203,10 +198,11 @@ static int dmic_mcu_sample_rate_get(struct snd_kcontrol *kcontrol,
 		snd_soc_kcontrol_component(kcontrol);
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
-	dev_info(component->dev, "Called dmic_mcu_sample_rate_get\n");
+
 	ucontrol->value.integer.value[0] = codec_data->sample_rate_hz;
-	dev_info(component->dev, "mcu_mic_sample_rate: %d\n",
-		 codec_data->sample_rate_hz);
+	dev_dbg(component->dev, "%s: mcu_mic_sample_rate: %d\n",
+		__func__, codec_data->sample_rate_hz);
+
 	return 0;
 }
 
@@ -222,24 +218,23 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 	int value = ucontrol->value.integer.value[0];
 	int ret;
 
-	dev_info(component->dev, "Called dmic_mcu_sample_rate_put\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 
 	if (value != 8000 && value != 16000 && value != 48000) {
-		dev_info(component->dev,
-			 "Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hertz)\n",
-			 value);
+		dev_err(component->dev,
+			"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
+			value);
 		return -EINVAL;
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
-				    value / 1000);
-	if (ret != 0) {
+		value / 1000);
+	if (ret != 0)
 		return ret;
-	}
 
 	codec_data->sample_rate_hz = value;
-	dev_info(component->dev, "new mcu_mic_sample_rate: %d\n",
-		 codec_data->sample_rate_hz);
+	dev_dbg(component->dev, "%s: new mcu_mic_sample_rate: %d\n",
+		__func__, codec_data->sample_rate_hz);
 
 	return 0;
 }
@@ -254,11 +249,9 @@ static int dmic_mcu_on_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
-	dev_info(component->dev, "Called dmic_mcu_on_get\n");
-
 	ucontrol->value.integer.value[0] = codec_data->mic_on;
-
-	dev_info(component->dev, "mcu_mic_on: %d\n", codec_data->mic_on);
+	dev_dbg(component->dev, "%s: mcu_mic_on: %d\n",
+		__func__, codec_data->mic_on);
 
 	return 0;
 }
@@ -275,27 +268,27 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	int value = ucontrol->value.integer.value[0];
 	int ret;
 
-	dev_info(component->dev, "Called static int dmic_mcu_on_put\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 
 	if (value != 0 && value != 1) {
-		dev_info(component->dev,
-			 "Invalid value: %d, it must be 1 or 0.\n", value);
+		dev_err(component->dev,
+			"Invalid value: %d, it must be 1 or 0.\n", value);
 		return -EINVAL;
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
-				    value ? 1 : 0);
-	if (ret != 0) {
+		value ? 1 : 0);
+	if (ret != 0)
 		return ret;
-	}
 
 	codec_data->mic_on = value;
-	dev_info(component->dev, "new mcu_mic_on: %d\n", codec_data->mic_on);
+	dev_dbg(component->dev, "%s: new mcu_mic_on: %d\n",
+		__func__, codec_data->mic_on);
 
 	return 0;
 }
 
-static const struct snd_kcontrol_new snd_controls[] = {
+static const struct snd_kcontrol_new mcu_snd_controls[] = {
 	// Defines a property DMIC_MCU On.
 	// It can be switched in console for example using tinyalsa:
 	// tinymix 'DMIC_MCU On' 1
@@ -314,21 +307,21 @@ static const struct snd_kcontrol_new snd_controls[] = {
 
 static int mcu_codec_probe(struct snd_soc_component *component)
 {
-	dev_info(component->dev, "Called mcu_codec_probe.\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 
 	return 0;
 }
 
 static void mcu_codec_remove(struct snd_soc_component *component)
 {
-	dev_info(component->dev, "Called mcu_codec_remove.\n");
+	dev_dbg(component->dev, "%s\n", __func__);
 }
 
 static struct snd_soc_component_driver mcu_mic_soc_component_driver = {
 	.probe = mcu_codec_probe,
 	.remove = mcu_codec_remove,
-	.controls = snd_controls,
-	.num_controls = ARRAY_SIZE(snd_controls),
+	.controls = mcu_snd_controls,
+	.num_controls = ARRAY_SIZE(mcu_snd_controls),
 };
 
 /*
@@ -336,9 +329,9 @@ static struct snd_soc_component_driver mcu_mic_soc_component_driver = {
  * goal of the codec is to turn the Mic on/off.
  */
 static struct snd_soc_dai_driver mcu_mic_soc_dai_driver = {
-	.name = "mcu-mic-codec-dai",
+	.name = "mcu_mic_codec_dai",
 	.capture = {
-			.stream_name = "Capture",
+			.stream_name = "MCU Mic DAI Capture",
 			.channels_min = 1,
 			.channels_max = 1,
 			.rates = SNDRV_PCM_RATE_48000,
@@ -355,7 +348,7 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	// [sample rate]: Units of hertz
 	struct mcu_mic_codec_data *codec_data;
 
-	dev_info(&pdev->dev, "Called mcu_mic_probe\n");
+	dev_dbg(&pdev->dev, "%s\n", __func__);
 
 	codec_data = devm_kzalloc(&pdev->dev, sizeof(struct mcu_mic_codec_data),
 				  GFP_KERNEL);
@@ -370,22 +363,14 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	codec_data->gain = 37;
 	platform_set_drvdata(pdev, codec_data);
 
-	ret = snd_soc_register_component(&pdev->dev,
-					 &mcu_mic_soc_component_driver,
-					 &mcu_mic_soc_dai_driver, 1);
+	ret = devm_snd_soc_register_component(&pdev->dev,
+		&mcu_mic_soc_component_driver,
+		&mcu_mic_soc_dai_driver,
+		1);
 
-	dev_info(&pdev->dev, "mcu_mic_probe ret: %d\n", ret);
+	dev_dbg(&pdev->dev, "%s: ret: %d\n", __func__, ret);
 
 	return ret;
-}
-
-static int mcu_mic_remove(struct platform_device *pdev)
-{
-	dev_info(&pdev->dev, "Called mcu_mic_remove\n");
-
-	snd_soc_unregister_component(&pdev->dev);
-
-	return 0;
 }
 
 const struct of_device_id mcu_mic_of_match[] = {
@@ -403,12 +388,11 @@ static struct platform_driver mcu_mic_driver = {
 			.of_match_table = of_match_ptr(mcu_mic_of_match),
 		},
 	.probe = mcu_mic_probe,
-	.remove = mcu_mic_remove,
 };
 
 /* Register the platform driver */
 module_platform_driver(mcu_mic_driver);
 
-MODULE_DESCRIPTION("ASoC mcu mic codec driver");
+MODULE_DESCRIPTION("ASoC MCU Mic codec driver");
 MODULE_LICENSE("GPL v2");
-MODULE_ALIAS("platform:mcu_mic-codec");
+MODULE_ALIAS("platform:mcu_mic_codec");
