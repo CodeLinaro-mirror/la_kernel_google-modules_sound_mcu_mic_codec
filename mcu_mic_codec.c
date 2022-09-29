@@ -26,56 +26,46 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+#define MIC_MCU_RATES		(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
+				SNDRV_PCM_RATE_48000)
+#define MIC_MCU_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_U16_LE)
+#define MIC_DEFAULT_SAMPLE_RATE	16000 // Must match mixer paths default config
+#define MIC_DEFAULT_GAIN	33 // Must match mixer paths default config
+
 #define NANOHUB_AUDIO_CHANNEL_ID 16
 
 // Values here should match MCU FW values defined in audio_services.cc
 #define DMIC_MCU_MESSAGE_VERSION 1
 #define DMIC_MCU_MESSAGE_MIC_ON 0x01
 #define DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ 0x02
-#define DMIC_MCU_MESSAGE_CHANNEL 0x03
+// #define DMIC_MCU_MESSAGE_CHANNEL 0x03 // <= Legacy. Not used anymore.
 #define DMIC_MCU_MESSAGE_GAIN 0x04
-
-enum dmic_mcu_channel {
-	DMIC_MCU_CHANNEL_LEFT,
-	DMIC_MCU_CHANNEL_RIGHT,
-	DMIC_MCU_CHANNEL_FALSE_STEREO,
-};
-
-static const char *const mcu_dmic_channel_enum_texts[] = {
-	"Left",
-	"Right",
-	"False Stereo",
-};
-
-static const unsigned int mcu_dmic_channel_enum_values[] = {
-	DMIC_MCU_CHANNEL_LEFT,
-	DMIC_MCU_CHANNEL_RIGHT,
-	DMIC_MCU_CHANNEL_FALSE_STEREO,
-};
-
-SOC_VALUE_ENUM_SINGLE_DECL(mcu_dmic_channel_enum, SND_SOC_NOPM, 0, 0,
-			   mcu_dmic_channel_enum_texts,
-			   mcu_dmic_channel_enum_values);
 
 extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 				    size_t length);
 
+// Structure used to store mcu dmic state:
+// [on/off] 1: it is on, 0: it is off.
+// [sample rate]: Units of hertz
+// [gain]: 0->63 and offset by 32. Therefore 32 means 0 gain
+// [pending_rec]: Utilized to track pending recording requested
 struct mcu_mic_codec_data {
 	int mic_on;
 	int sample_rate_hz;
-	enum dmic_mcu_channel channel;
 	int gain;
+
+	atomic_t pending_rec;
 };
 
 static int dmic_mcu_send_message(struct snd_soc_component *component,
-				 char mcu_message_id, char data)
+				 char mcu_message_id, int data)
 {
 	char buffer[3];
 	ssize_t bytes;
 
-	buffer[0] = DMIC_MCU_MESSAGE_VERSION; // version
-	buffer[1] = mcu_message_id;	      // message identifier
-	buffer[2] = data;
+	buffer[0] = DMIC_MCU_MESSAGE_VERSION;	// version
+	buffer[1] = mcu_message_id;		// message identifier
+	buffer[2] = (char)data;
 
 	bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
 				     sizeof(buffer));
@@ -130,61 +120,8 @@ static int dmic_mcu_input_gain_put(struct snd_kcontrol *kcontrol,
 		return ret;
 
 	codec_data->gain = value;
-	dev_dbg(component->dev, "%s: new mcu_input_gain: %d\n",
+	dev_info(component->dev, "%s: new mcu_input_gain: %d\n",
 		__func__, codec_data->gain);
-
-	return 0;
-}
-
-// The callback that is called when ASOC needs to fetch the value of the
-// property 'DMIC_MCU Channel'.
-static int dmic_mcu_channel_get(struct snd_kcontrol *kcontrol,
-				struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct mcu_mic_codec_data *codec_data =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = codec_data->channel;
-	dev_dbg(component->dev, "%s: mcu_mic_channel: %d (%s)\n",
-		__func__, codec_data->channel,
-		mcu_dmic_channel_enum_texts[codec_data->channel]);
-
-	return 0;
-}
-
-// The callback that is called when ASOC needs to set the value of the
-// property 'DMIC_MCU Channel'.
-static int dmic_mcu_channel_put(struct snd_kcontrol *kcontrol,
-				struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct mcu_mic_codec_data *codec_data =
-		snd_soc_component_get_drvdata(component);
-	int value = ucontrol->value.integer.value[0];
-	int ret;
-
-	dev_dbg(component->dev, "%s\n", __func__);
-
-	if (value != DMIC_MCU_CHANNEL_LEFT &&
-		value != DMIC_MCU_CHANNEL_RIGHT &&
-	 	value != DMIC_MCU_CHANNEL_FALSE_STEREO) {
-		dev_err(component->dev,
-			"Invalid value: %d, it must be Left, Right or 'False Stereo'.\n",
-			value);
-		return -EINVAL;
-	}
-
-	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_CHANNEL, value);
-	if (ret != 0)
-		return ret;
-
-	codec_data->channel = value;
-	dev_dbg(component->dev, "%s: new mcu_mic_channel: %d (%s)\n",
-		__func__, codec_data->channel,
-		mcu_dmic_channel_enum_texts[codec_data->channel]);
 
 	return 0;
 }
@@ -200,7 +137,7 @@ static int dmic_mcu_sample_rate_get(struct snd_kcontrol *kcontrol,
 		snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = codec_data->sample_rate_hz;
-	dev_dbg(component->dev, "%s: mcu_mic_sample_rate: %d\n",
+	dev_info(component->dev, "%s: mcu_mic_sample_rate: %d\n",
 		__func__, codec_data->sample_rate_hz);
 
 	return 0;
@@ -221,10 +158,22 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 	dev_dbg(component->dev, "%s\n", __func__);
 
 	if (value != 8000 && value != 16000 && value != 48000) {
-		dev_err(component->dev,
-			"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
-			value);
-		return -EINVAL;
+		if (value == 0) {
+			// Gets here when starting a recording that needs to wait
+			// for the sampling rate to arrive in mcu_mic_hw_params().
+			// In this case, we don't want to do anything and wait for
+			// the update to happen in mcu_mic_hw_params().
+			codec_data->sample_rate_hz = value;
+			dev_info(component->dev, "%s: Special mixer_paths request\n",
+				__func__);
+
+			return 0;
+		} else {
+			dev_err(component->dev,
+				"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
+				value);
+			return -EINVAL;
+		}
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
@@ -233,7 +182,7 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 		return ret;
 
 	codec_data->sample_rate_hz = value;
-	dev_dbg(component->dev, "%s: new mcu_mic_sample_rate: %d\n",
+	dev_info(component->dev, "%s: new mcu_mic_sample_rate: %d\n",
 		__func__, codec_data->sample_rate_hz);
 
 	return 0;
@@ -250,7 +199,7 @@ static int dmic_mcu_on_get(struct snd_kcontrol *kcontrol,
 		snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = codec_data->mic_on;
-	dev_dbg(component->dev, "%s: mcu_mic_on: %d\n",
+	dev_info(component->dev, "%s: mcu_mic_on: %d\n",
 		__func__, codec_data->mic_on);
 
 	return 0;
@@ -274,6 +223,18 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		dev_err(component->dev,
 			"Invalid value: %d, it must be 1 or 0.\n", value);
 		return -EINVAL;
+	} else if (value == 1 && codec_data->sample_rate_hz == 0) {
+		// Gets here when starting a recording that needs to wait
+		// for the sampling rate to arrive in mcu_mic_hw_params().
+		// In this case, we don't want to do anything and wait for
+		// the update to happen in mcu_mic_hw_params().
+		atomic_set(&codec_data->pending_rec, 1);
+		dev_info(component->dev, "%s: Special mixer_paths request\n",
+			__func__);
+
+		return 0;
+	} else if (value == 0) {
+		atomic_set(&codec_data->pending_rec, 0);
 	}
 
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
@@ -282,7 +243,7 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		return ret;
 
 	codec_data->mic_on = value;
-	dev_dbg(component->dev, "%s: new mcu_mic_on: %d\n",
+	dev_info(component->dev, "%s: new mcu_mic_on: %d\n",
 		__func__, codec_data->mic_on);
 
 	return 0;
@@ -296,8 +257,6 @@ static const struct snd_kcontrol_new mcu_snd_controls[] = {
 		       dmic_mcu_on_put),
 	SOC_SINGLE_EXT("DMIC_MCU Sample Rate", SND_SOC_NOPM, 0, 48000, 0,
 		       dmic_mcu_sample_rate_get, dmic_mcu_sample_rate_put),
-	SOC_VALUE_ENUM_EXT("DMIC_MCU Channel", mcu_dmic_channel_enum,
-			   dmic_mcu_channel_get, dmic_mcu_channel_put),
 	// Input Gain is mapped from [-32, 31] to [0, 63]. This is because
 	// tinymix does not accept negative numbers. It processes the
 	// negative sign as an argument option prefix.
@@ -324,28 +283,75 @@ static struct snd_soc_component_driver mcu_mic_soc_component_driver = {
 	.num_controls = ARRAY_SIZE(mcu_snd_controls),
 };
 
-/*
- * The codec DAI driver. It's properties are not used at the moment, as the main
- * goal of the codec is to turn the Mic on/off.
- */
+static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
+			   struct snd_pcm_hw_params *params,
+			   struct snd_soc_dai *dai)
+{
+	struct snd_soc_component *component = dai->component;
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+	u32 sample_rate = 0;
+	int ret;
+
+	// Double checking there is indeed a pending recording going on
+	if (atomic_cmpxchg(&codec_data->pending_rec, 1, 0)) {
+		sample_rate = params_rate(params);
+
+		// Double check the requested sampling rate is a valid one.
+		if (sample_rate != 8000 && sample_rate != 16000 && sample_rate != 48000) {
+			dev_err(component->dev,
+				"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
+				sample_rate);
+			return -EINVAL;
+		}
+
+		dev_info(component->dev, "Sampling at: %lu\n", sample_rate);
+
+		// Set MCU sampling rate with the one requested by the AP to the ADSP
+		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+			(int)(sample_rate / 1000));
+		if (ret != 0) {
+			dev_err(component->dev,
+				"Error sending DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ: %d", ret);
+			return -EIO;
+		}
+		codec_data->sample_rate_hz = sample_rate;
+
+		// Send message to MCU to start recording
+		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON, 1);
+		if (ret != 0) {
+			dev_err(component->dev,
+				"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
+			return -EIO;
+		}
+		codec_data->mic_on = 1;
+	} else {
+		dev_err(component->dev, "Called without calling 'DMIC_MCU On' first");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static struct snd_soc_dai_ops mcu_mic_dai_ops = {
+	.hw_params = mcu_mic_hw_params,
+};
+
 static struct snd_soc_dai_driver mcu_mic_soc_dai_driver = {
 	.name = "mcu_mic_codec_dai",
 	.capture = {
 			.stream_name = "MCU Mic DAI Capture",
 			.channels_min = 1,
 			.channels_max = 1,
-			.rates = SNDRV_PCM_RATE_48000,
-			.formats = (SNDRV_PCM_FMTBIT_S16_LE |
-				    SNDRV_PCM_FMTBIT_U16_LE),
+			.rates = MIC_MCU_RATES,
+			.formats = MIC_MCU_FORMATS,
 		},
+	.ops = &mcu_mic_dai_ops,
 };
 
 static int mcu_mic_probe(struct platform_device *pdev)
 {
 	int ret;
-	// Structure used to store mcu dmic state:
-	// [on/off] 1: it is on, 0: it is off.
-	// [sample rate]: Units of hertz
 	struct mcu_mic_codec_data *codec_data;
 
 	dev_dbg(&pdev->dev, "%s\n", __func__);
@@ -357,10 +363,8 @@ static int mcu_mic_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 	codec_data->mic_on = 0;
-	codec_data->sample_rate_hz = 16000;
-	codec_data->channel = DMIC_MCU_CHANNEL_RIGHT;
-	// gain is offset by 32. Therefore 32 means 0 gain
-	codec_data->gain = 37;
+	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
+	codec_data->gain = MIC_DEFAULT_GAIN;
 	platform_set_drvdata(pdev, codec_data);
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
