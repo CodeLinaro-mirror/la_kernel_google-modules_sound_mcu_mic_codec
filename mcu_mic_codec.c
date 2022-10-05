@@ -21,6 +21,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/types.h>
+#include <linux/mutex.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -49,12 +51,14 @@ extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 // [sample rate]: Units of hertz
 // [gain]: 0->63 and offset by 32. Therefore 32 means 0 gain
 // [pending_rec]: Utilized to track pending recording requested
+// [iolock]: Utilized to guarantee integrity of the data
 struct mcu_mic_codec_data {
 	int mic_on;
 	int sample_rate_hz;
 	int gain;
 
 	atomic_t pending_rec;
+	struct mutex iolock;
 };
 
 static int dmic_mcu_send_message(struct snd_soc_component *component,
@@ -136,9 +140,11 @@ static int dmic_mcu_sample_rate_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&codec_data->iolock);
 	ucontrol->value.integer.value[0] = codec_data->sample_rate_hz;
 	dev_info(component->dev, "%s: mcu_mic_sample_rate: %d\n",
 		__func__, codec_data->sample_rate_hz);
+	mutex_unlock(&codec_data->iolock);
 
 	return 0;
 }
@@ -163,7 +169,9 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 			// for the sampling rate to arrive in mcu_mic_hw_params().
 			// In this case, we don't want to do anything and wait for
 			// the update to happen in mcu_mic_hw_params().
+			mutex_lock(&codec_data->iolock);
 			codec_data->sample_rate_hz = value;
+			mutex_unlock(&codec_data->iolock);
 			dev_info(component->dev, "%s: Special mixer_paths request\n",
 				__func__);
 
@@ -181,9 +189,11 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 	if (ret != 0)
 		return ret;
 
+	mutex_lock(&codec_data->iolock);
 	codec_data->sample_rate_hz = value;
 	dev_info(component->dev, "%s: new mcu_mic_sample_rate: %d\n",
 		__func__, codec_data->sample_rate_hz);
+	mutex_unlock(&codec_data->iolock);
 
 	return 0;
 }
@@ -198,9 +208,11 @@ static int dmic_mcu_on_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&codec_data->iolock);
 	ucontrol->value.integer.value[0] = codec_data->mic_on;
 	dev_info(component->dev, "%s: mcu_mic_on: %d\n",
 		__func__, codec_data->mic_on);
+	mutex_unlock(&codec_data->iolock);
 
 	return 0;
 }
@@ -215,14 +227,17 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 	int value = ucontrol->value.integer.value[0];
-	int ret;
+	int ret = 0;
 
 	dev_dbg(component->dev, "%s\n", __func__);
+
+	mutex_lock(&codec_data->iolock);
 
 	if (value != 0 && value != 1) {
 		dev_err(component->dev,
 			"Invalid value: %d, it must be 1 or 0.\n", value);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto end;
 	} else if (value == 1 && codec_data->sample_rate_hz == 0) {
 		// Gets here when starting a recording that needs to wait
 		// for the sampling rate to arrive in mcu_mic_hw_params().
@@ -232,7 +247,7 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		dev_info(component->dev, "%s: Special mixer_paths request\n",
 			__func__);
 
-		return 0;
+		goto end;
 	} else if (value == 0) {
 		atomic_set(&codec_data->pending_rec, 0);
 	}
@@ -240,13 +255,17 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
 		value ? 1 : 0);
 	if (ret != 0)
-		return ret;
+		goto end;
 
 	codec_data->mic_on = value;
+
 	dev_info(component->dev, "%s: new mcu_mic_on: %d\n",
 		__func__, codec_data->mic_on);
 
-	return 0;
+end:
+	mutex_unlock(&codec_data->iolock);
+
+	return ret;
 }
 
 static const struct snd_kcontrol_new mcu_snd_controls[] = {
@@ -315,7 +334,9 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 				"Error sending DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ: %d", ret);
 			return -EIO;
 		}
+		mutex_lock(&codec_data->iolock);
 		codec_data->sample_rate_hz = sample_rate;
+		mutex_unlock(&codec_data->iolock);
 
 		// Send message to MCU to start recording
 		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON, 1);
@@ -324,7 +345,9 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 				"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
 			return -EIO;
 		}
+		mutex_lock(&codec_data->iolock);
 		codec_data->mic_on = 1;
+		mutex_unlock(&codec_data->iolock);
 	} else {
 		dev_err(component->dev, "Called without calling 'DMIC_MCU On' first");
 		return -EINVAL;
@@ -365,7 +388,10 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	codec_data->mic_on = 0;
 	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
 	codec_data->gain = MIC_DEFAULT_GAIN;
+
 	platform_set_drvdata(pdev, codec_data);
+
+	mutex_init(&codec_data->iolock);
 
 	ret = devm_snd_soc_register_component(&pdev->dev,
 		&mcu_mic_soc_component_driver,
@@ -376,6 +402,19 @@ static int mcu_mic_probe(struct platform_device *pdev)
 
 	return ret;
 }
+
+static int mcu_mic_remove(struct platform_device *pdev)
+{
+	struct mcu_mic_codec_data *codec_data =
+		platform_get_drvdata(pdev);
+
+	dev_dbg(&pdev->dev, "%s\n", __func__);
+
+	mutex_destroy(&codec_data->iolock);
+
+	return 0;
+}
+
 
 const struct of_device_id mcu_mic_of_match[] = {
 	{
@@ -392,6 +431,7 @@ static struct platform_driver mcu_mic_driver = {
 			.of_match_table = of_match_ptr(mcu_mic_of_match),
 		},
 	.probe = mcu_mic_probe,
+	.remove = mcu_mic_remove,
 };
 
 /* Register the platform driver */
