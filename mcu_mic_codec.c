@@ -47,18 +47,23 @@ extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 				    size_t length);
 
 // Structure used to store mcu dmic state:
-// [on/off] 1: it is on, 0: it is off.
-// [sample rate]: Units of hertz
+// [mic_on] 1: it is on, 0: it is off, 255: fake rec
+// [sample_rate_hz]: Units of hertz
 // [gain]: 0->63 and offset by 32. Therefore 32 means 0 gain
-// [pending_rec]: Utilized to track pending recording requested
+// [pending_rec]: Pending rec. Same values as mic_on
 // [iolock]: Utilized to guarantee integrity of the data
 struct mcu_mic_codec_data {
 	int mic_on;
 	int sample_rate_hz;
 	int gain;
-
-	atomic_t pending_rec;
+	int pending_rec;
 	struct mutex iolock;
+};
+
+enum dmic_mcu_on {
+	DMIC_MCU_ON_OFF,
+	DMIC_MCU_ON_ON,
+	DMIC_MCU_ON_FAKE_REC = 255,
 };
 
 static int dmic_mcu_send_message(struct snd_soc_component *component,
@@ -233,27 +238,29 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 
 	mutex_lock(&codec_data->iolock);
 
-	if (value != 0 && value != 1) {
+	if (value != DMIC_MCU_ON_OFF &&
+		value != DMIC_MCU_ON_ON &&
+		value != DMIC_MCU_ON_FAKE_REC) {
 		dev_err(component->dev,
-			"Invalid value: %d, it must be 1 or 0.\n", value);
+			"Invalid value: %d, it must be %d, %d, or %d.\n", value,
+			DMIC_MCU_ON_OFF, DMIC_MCU_ON_ON, DMIC_MCU_ON_FAKE_REC);
 		ret = -EINVAL;
 		goto end;
-	} else if (value == 1 && codec_data->sample_rate_hz == 0) {
+	} else if ((value == DMIC_MCU_ON_ON || value == DMIC_MCU_ON_FAKE_REC) &&
+		codec_data->sample_rate_hz == 0) {
 		// Gets here when starting a recording that needs to wait
 		// for the sampling rate to arrive in mcu_mic_hw_params().
 		// In this case, we don't want to do anything and wait for
 		// the update to happen in mcu_mic_hw_params().
-		atomic_set(&codec_data->pending_rec, 1);
-		dev_info(component->dev, "%s: Special mixer_paths request\n",
-			__func__);
-
+		codec_data->pending_rec = value;
+		dev_info(component->dev, "%s: Special mixer_paths request: %d\n",
+			__func__, value);
 		goto end;
-	} else if (value == 0) {
-		atomic_set(&codec_data->pending_rec, 0);
+	} else if (value == DMIC_MCU_ON_OFF) {
+		codec_data->pending_rec = DMIC_MCU_ON_OFF;
 	}
 
-	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
-		value ? 1 : 0);
+	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON, value);
 	if (ret != 0)
 		goto end;
 
@@ -272,15 +279,15 @@ static const struct snd_kcontrol_new mcu_snd_controls[] = {
 	// Defines a property DMIC_MCU On.
 	// It can be switched in console for example using tinyalsa:
 	// tinymix 'DMIC_MCU On' 1
-	SOC_SINGLE_EXT("DMIC_MCU On", SND_SOC_NOPM, 0, 1, 0, dmic_mcu_on_get,
-		       dmic_mcu_on_put),
+	SOC_SINGLE_EXT("DMIC_MCU On", SND_SOC_NOPM, 0, 255, 0, dmic_mcu_on_get,
+		dmic_mcu_on_put),
 	SOC_SINGLE_EXT("DMIC_MCU Sample Rate", SND_SOC_NOPM, 0, 48000, 0,
-		       dmic_mcu_sample_rate_get, dmic_mcu_sample_rate_put),
+		dmic_mcu_sample_rate_get, dmic_mcu_sample_rate_put),
 	// Input Gain is mapped from [-32, 31] to [0, 63]. This is because
 	// tinymix does not accept negative numbers. It processes the
 	// negative sign as an argument option prefix.
 	SOC_SINGLE_EXT("DMIC_MCU Input Gain", SND_SOC_NOPM, 0, 63, 0,
-		       dmic_mcu_input_gain_get, dmic_mcu_input_gain_put),
+		dmic_mcu_input_gain_get, dmic_mcu_input_gain_put),
 };
 
 static int mcu_codec_probe(struct snd_soc_component *component)
@@ -310,10 +317,12 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 	u32 sample_rate = 0;
-	int ret;
+	int ret = 0;
+
+	mutex_lock(&codec_data->iolock);
 
 	// Double checking there is indeed a pending recording going on
-	if (atomic_cmpxchg(&codec_data->pending_rec, 1, 0)) {
+	if (codec_data->pending_rec) {
 		sample_rate = params_rate(params);
 
 		// Double check the requested sampling rate is a valid one.
@@ -321,7 +330,8 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 			dev_err(component->dev,
 				"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
 				sample_rate);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto end;
 		}
 
 		dev_info(component->dev, "Sampling at: %lu\n", sample_rate);
@@ -332,28 +342,32 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 		if (ret != 0) {
 			dev_err(component->dev,
 				"Error sending DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ: %d", ret);
-			return -EIO;
+			ret = -EIO;
+			goto end;
 		}
-		mutex_lock(&codec_data->iolock);
 		codec_data->sample_rate_hz = sample_rate;
-		mutex_unlock(&codec_data->iolock);
 
 		// Send message to MCU to start recording
-		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON, 1);
+		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
+			codec_data->pending_rec);
 		if (ret != 0) {
 			dev_err(component->dev,
 				"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
-			return -EIO;
+			ret = -EIO;
+			goto end;
 		}
-		mutex_lock(&codec_data->iolock);
-		codec_data->mic_on = 1;
-		mutex_unlock(&codec_data->iolock);
+		codec_data->mic_on = codec_data->pending_rec;
 	} else {
 		dev_err(component->dev, "Called without calling 'DMIC_MCU On' first");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto end;
 	}
 
-	return 0;
+end:
+	codec_data->pending_rec = DMIC_MCU_ON_OFF;
+	mutex_unlock(&codec_data->iolock);
+
+	return ret;
 }
 
 static struct snd_soc_dai_ops mcu_mic_dai_ops = {
@@ -385,7 +399,7 @@ static int mcu_mic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "No memory for codec_data\n");
 		return -ENOMEM;
 	}
-	codec_data->mic_on = 0;
+	codec_data->mic_on = DMIC_MCU_ON_OFF;
 	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
 	codec_data->gain = MIC_DEFAULT_GAIN;
 
