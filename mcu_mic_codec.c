@@ -28,20 +28,37 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
+
+// Valid sampling rates for the MCU DMIC
+#define MCU_PCM_RATE_8000	(8000)
+#define MCU_PCM_RATE_16000	(16000)
+#define MCU_PCM_RATE_48000	(48000)
 #define MIC_MCU_RATES		(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
 				SNDRV_PCM_RATE_48000)
-#define MIC_MCU_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_U16_LE)
-#define MIC_DEFAULT_SAMPLE_RATE	16000 // Must match mixer paths default config
-#define MIC_DEFAULT_GAIN	33 // Must match mixer paths default config
 
-#define NANOHUB_AUDIO_CHANNEL_ID 16
+// Valid formats for the MCU DMIC
+#define MIC_MCU_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_U16_LE)
+
+// Must match mixer paths default config + MCU side FW
+#define MIC_DEFAULT_SAMPLE_RATE	(MCU_PCM_RATE_16000)
+// Must match MCU side FW
+#define MIC_MIN_GAIN		(0)
+#define MIC_MAX_GAIN		(12)
+#define MIC_DEFAULT_GAIN	(3)
+
+// Values validated by Audio tuning team
+#define GAIN_FOR_8000	(0)
+#define GAIN_FOR_16000	(6)
+#define GAIN_FOR_48000	(2)
+
+#define NANOHUB_AUDIO_CHANNEL_ID (16)
 
 // Values here should match MCU FW values defined in audio_services.cc
-#define DMIC_MCU_MESSAGE_VERSION 1
-#define DMIC_MCU_MESSAGE_MIC_ON 0x01
-#define DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ 0x02
-// #define DMIC_MCU_MESSAGE_CHANNEL 0x03 // <= Legacy. Not used anymore.
-#define DMIC_MCU_MESSAGE_GAIN 0x04
+#define DMIC_MCU_MESSAGE_VERSION		(1)
+#define DMIC_MCU_MESSAGE_MIC_ON			(0x01)
+#define DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ	(0x02)
+// #define DMIC_MCU_MESSAGE_CHANNEL		(0x03) // <= Legacy. Not used anymore.
+#define DMIC_MCU_MESSAGE_GAIN			(0x04)
 
 extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 				    size_t length);
@@ -49,13 +66,15 @@ extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 // Structure used to store mcu dmic state:
 // [mic_on] 1: it is on, 0: it is off, 255: fake rec
 // [sample_rate_hz]: Units of hertz
-// [gain]: 0->63 and offset by 32. Therefore 32 means 0 gain
+// [gain]: 0->12 is the gainshift the MCU DMIC uses
+// [gain_user_requested]: Gain requested from tinymix control
 // [pending_rec]: Pending rec. Same values as mic_on
 // [iolock]: Utilized to guarantee integrity of the data
 struct mcu_mic_codec_data {
 	int mic_on;
 	int sample_rate_hz;
 	int gain;
+	bool gain_user_requested;
 	int pending_rec;
 	struct mutex iolock;
 };
@@ -96,9 +115,11 @@ static int dmic_mcu_input_gain_get(struct snd_kcontrol *kcontrol,
 	struct mcu_mic_codec_data *codec_data =
 		snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&codec_data->iolock);
 	ucontrol->value.integer.value[0] = codec_data->gain;
 	dev_dbg(component->dev, "%s: mcu_input_gain: %d\n",
 		__func__, codec_data->gain);
+	mutex_unlock(&codec_data->iolock);
 
 	return 0;
 }
@@ -117,10 +138,10 @@ static int dmic_mcu_input_gain_put(struct snd_kcontrol *kcontrol,
 
 	dev_dbg(component->dev, "%s\n", __func__);
 
-	if (value < 0 || value > 63) {
+	if (value < MIC_MIN_GAIN || value > MIC_MAX_GAIN) {
 		dev_err(component->dev,
-			"Invalid value: %d, it must be between 0 and 63\n",
-			value);
+			"Invalid value: %d, it must be between %d and %d\n",
+			value, MIC_MIN_GAIN, MIC_MAX_GAIN);
 		return -EINVAL;
 	}
 
@@ -128,9 +149,12 @@ static int dmic_mcu_input_gain_put(struct snd_kcontrol *kcontrol,
 	if (ret != 0)
 		return ret;
 
+	mutex_lock(&codec_data->iolock);
+	codec_data->gain_user_requested = true;
 	codec_data->gain = value;
 	dev_info(component->dev, "%s: new mcu_input_gain: %d\n",
 		__func__, codec_data->gain);
+	mutex_unlock(&codec_data->iolock);
 
 	return 0;
 }
@@ -168,7 +192,9 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 
 	dev_dbg(component->dev, "%s\n", __func__);
 
-	if (value != 8000 && value != 16000 && value != 48000) {
+	if (value != MCU_PCM_RATE_8000
+		&& value != MCU_PCM_RATE_16000
+		&& value != MCU_PCM_RATE_48000) {
 		if (value == 0) {
 			// Gets here when starting a recording that needs to wait
 			// for the sampling rate to arrive in mcu_mic_hw_params().
@@ -183,8 +209,9 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 			return 0;
 		} else {
 			dev_err(component->dev,
-				"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
-				value);
+				"Invalid Sample Rate: %d. (Valid rates: %d, %d, %d Hz)\n",
+				value, MCU_PCM_RATE_8000, MCU_PCM_RATE_16000,
+				MCU_PCM_RATE_48000);
 			return -EINVAL;
 		}
 	}
@@ -257,6 +284,7 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 			__func__, value);
 		goto end;
 	} else if (value == DMIC_MCU_ON_OFF) {
+		codec_data->gain_user_requested = false;
 		codec_data->pending_rec = DMIC_MCU_ON_OFF;
 	}
 
@@ -279,14 +307,11 @@ static const struct snd_kcontrol_new mcu_snd_controls[] = {
 	// Defines a property DMIC_MCU On.
 	// It can be switched in console for example using tinyalsa:
 	// tinymix 'DMIC_MCU On' 1
-	SOC_SINGLE_EXT("DMIC_MCU On", SND_SOC_NOPM, 0, 255, 0, dmic_mcu_on_get,
-		dmic_mcu_on_put),
-	SOC_SINGLE_EXT("DMIC_MCU Sample Rate", SND_SOC_NOPM, 0, 48000, 0,
+	SOC_SINGLE_EXT("DMIC_MCU On", SND_SOC_NOPM, 0, DMIC_MCU_ON_FAKE_REC, 0,
+		dmic_mcu_on_get, dmic_mcu_on_put),
+	SOC_SINGLE_EXT("DMIC_MCU Sample Rate", SND_SOC_NOPM, 0, MCU_PCM_RATE_48000, 0,
 		dmic_mcu_sample_rate_get, dmic_mcu_sample_rate_put),
-	// Input Gain is mapped from [-32, 31] to [0, 63]. This is because
-	// tinymix does not accept negative numbers. It processes the
-	// negative sign as an argument option prefix.
-	SOC_SINGLE_EXT("DMIC_MCU Input Gain", SND_SOC_NOPM, 0, 63, 0,
+	SOC_SINGLE_EXT("DMIC_MCU Input Gain", SND_SOC_NOPM, 0, MIC_MAX_GAIN, 0,
 		dmic_mcu_input_gain_get, dmic_mcu_input_gain_put),
 };
 
@@ -326,10 +351,13 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 		sample_rate = params_rate(params);
 
 		// Double check the requested sampling rate is a valid one.
-		if (sample_rate != 8000 && sample_rate != 16000 && sample_rate != 48000) {
+		if (sample_rate != MCU_PCM_RATE_8000
+			&& sample_rate != MCU_PCM_RATE_16000
+			&& sample_rate != MCU_PCM_RATE_48000) {
 			dev_err(component->dev,
-				"Invalid Sample Rate: %d. (Valid rates: 8000, 16000, 48000 Hz)\n",
-				sample_rate);
+				"Invalid Sample Rate: %d. (Valid rates: %d, %d, %d Hz)\n",
+				sample_rate, MCU_PCM_RATE_8000, MCU_PCM_RATE_16000,
+				MCU_PCM_RATE_48000);
 			ret = -EINVAL;
 			goto end;
 		}
@@ -346,6 +374,29 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 			goto end;
 		}
 		codec_data->sample_rate_hz = sample_rate;
+
+		// Set MCU gain if none was requested through tinymix controls.
+		// Note that only when using tinymix/audio factory commands would the gain
+		// be set. In all other cases through regular Android operations, the gain
+		// will always be set here, not in the mixer_paths_monaco_idp_google.xml
+		if (!codec_data->gain_user_requested) {
+			int value = 0;
+			if (sample_rate == MCU_PCM_RATE_8000)
+				value = GAIN_FOR_8000;
+			else if (sample_rate == MCU_PCM_RATE_16000)
+				value = GAIN_FOR_16000;
+			else // sample_rate == MCU_PCM_RATE_48000
+				value = GAIN_FOR_48000;
+
+			ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_GAIN, value);
+			if (ret != 0) {
+				dev_err(component->dev,
+					"Error sending DMIC_MCU_MESSAGE_GAIN: %d", ret);
+				ret = -EIO;
+				goto end;
+			}
+			codec_data->gain = value;
+		}
 
 		// Send message to MCU to start recording
 		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
@@ -364,6 +415,7 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 	}
 
 end:
+	codec_data->gain_user_requested = false;
 	codec_data->pending_rec = DMIC_MCU_ON_OFF;
 	mutex_unlock(&codec_data->iolock);
 
