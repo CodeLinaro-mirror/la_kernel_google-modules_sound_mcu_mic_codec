@@ -43,7 +43,7 @@
 #define MIC_DEFAULT_SAMPLE_RATE	(MCU_PCM_RATE_16000)
 // Must match MCU side FW
 #define MIC_MIN_GAIN		(0)
-#define MIC_MAX_GAIN		(12)
+#define MIC_MAX_GAIN		(15)
 #define MIC_DEFAULT_GAIN	(3)
 
 // Values validated by Audio tuning team
@@ -66,7 +66,7 @@ extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 // Structure used to store mcu dmic state:
 // [mic_on] 1: it is on, 0: it is off, 255: fake rec
 // [sample_rate_hz]: Units of hertz
-// [gain]: 0->12 is the gainshift the MCU DMIC uses
+// [gain]: 0->15 is the gainshift the MCU DMIC uses
 // [gain_user_requested]: Gain requested from tinymix control
 // [pending_rec]: Pending rec. Same values as mic_on
 // [iolock]: Utilized to guarantee integrity of the data
