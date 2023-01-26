@@ -47,9 +47,11 @@
 #define MIC_DEFAULT_GAIN	(3)
 
 // Values validated by Audio tuning team
+// All gains are set to 0 and each individual use case is
+// added proper gain directly in its ACDB audio topology
 #define GAIN_FOR_8000	(0)
-#define GAIN_FOR_16000	(6)
-#define GAIN_FOR_48000	(2)
+#define GAIN_FOR_16000	(0)
+#define GAIN_FOR_48000	(0)
 
 #define NANOHUB_AUDIO_CHANNEL_ID (16)
 
