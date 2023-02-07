@@ -2,9 +2,6 @@
  * The module represents a ASOC codec driver responsible for turning Microphone
  * on the MCU on or off.
  *
- * Currently it's only a stub: it does not actually communicate with the MCU
- * yet, that will be added later when the communication lib is available.
- *
  * Copyright 2022 Google LLC
  *
  * This program is free software; you can redistribute it and/or modify
@@ -84,6 +81,7 @@ struct mcu_mic_codec_data {
 enum dmic_mcu_on {
 	DMIC_MCU_ON_OFF,
 	DMIC_MCU_ON_ON,
+	DMIC_MCU_ON_SAWTOOTH_REC = 254,
 	DMIC_MCU_ON_FAKE_REC = 255,
 };
 
@@ -269,13 +267,16 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 
 	if (value != DMIC_MCU_ON_OFF &&
 		value != DMIC_MCU_ON_ON &&
-		value != DMIC_MCU_ON_FAKE_REC) {
+		value != DMIC_MCU_ON_FAKE_REC &&
+		value != DMIC_MCU_ON_SAWTOOTH_REC) {
 		dev_err(component->dev,
-			"Invalid value: %d, it must be %d, %d, or %d.\n", value,
-			DMIC_MCU_ON_OFF, DMIC_MCU_ON_ON, DMIC_MCU_ON_FAKE_REC);
+			"Invalid value: %d, it must be %d, %d, %d, or %d.\n", value,
+			DMIC_MCU_ON_OFF, DMIC_MCU_ON_ON, DMIC_MCU_ON_SAWTOOTH_REC,
+			DMIC_MCU_ON_FAKE_REC);
 		ret = -EINVAL;
 		goto end;
-	} else if ((value == DMIC_MCU_ON_ON || value == DMIC_MCU_ON_FAKE_REC) &&
+	} else if ((value == DMIC_MCU_ON_ON || value == DMIC_MCU_ON_FAKE_REC ||
+		value == DMIC_MCU_ON_SAWTOOTH_REC) &&
 		codec_data->sample_rate_hz == 0) {
 		// Gets here when starting a recording that needs to wait
 		// for the sampling rate to arrive in mcu_mic_hw_params().
