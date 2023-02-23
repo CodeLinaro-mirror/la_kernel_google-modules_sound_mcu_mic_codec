@@ -58,9 +58,17 @@
 #define DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ	(0x02)
 // #define DMIC_MCU_MESSAGE_CHANNEL		(0x03) // <= Legacy. Not used anymore.
 #define DMIC_MCU_MESSAGE_GAIN			(0x04)
+#define DMIC_MCU_MESSAGE_MIC_READY		(0x05)
+
+/* Only for external static functions */
+static struct platform_device *priv_platform_device;
 
 extern ssize_t nanohub_send_message(int channel_id, const char *buffer,
 				    size_t length);
+extern void nanohub_register_listener(
+	int channel_id,
+	void (*on_message_received)(const char *buffer, size_t length));
+extern void nanohub_unregister_listener(int channel_id);
 
 // Structure used to store mcu dmic state:
 // [mic_on] 1: it is on, 0: it is off, 255: fake rec
@@ -85,7 +93,7 @@ enum dmic_mcu_on {
 	DMIC_MCU_ON_FAKE_REC = 255,
 };
 
-static int dmic_mcu_send_message(struct snd_soc_component *component,
+static int dmic_mcu_send_message(struct device *dev,
 				 char mcu_message_id, int data)
 {
 	char buffer[3];
@@ -98,7 +106,7 @@ static int dmic_mcu_send_message(struct snd_soc_component *component,
 	bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
 				     sizeof(buffer));
 	if (bytes != sizeof(buffer)) {
-		dev_err(component->dev, "Bytes sent expected = %zd, actual = %zd\n",
+		dev_err(dev, "Bytes sent expected = %zd, actual = %zd\n",
 			sizeof(buffer), bytes);
 		return -EIO;
 	}
@@ -145,7 +153,7 @@ static int dmic_mcu_input_gain_put(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	}
 
-	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_GAIN, value);
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_GAIN, value);
 	if (ret != 0)
 		return ret;
 
@@ -216,7 +224,7 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 		}
 	}
 
-	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
 		value / 1000);
 	if (ret != 0)
 		return ret;
@@ -291,7 +299,7 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		codec_data->pending_rec = DMIC_MCU_ON_OFF;
 	}
 
-	ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON, value);
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON, value);
 	if (ret != 0)
 		goto end;
 
@@ -368,7 +376,8 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 		dev_info(component->dev, "Sampling at: %lu\n", sample_rate);
 
 		// Set MCU sampling rate with the one requested by the AP to the ADSP
-		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+		ret = dmic_mcu_send_message(component->dev,
+			DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
 			(int)(sample_rate / 1000));
 		if (ret != 0) {
 			dev_err(component->dev,
@@ -391,7 +400,7 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 			else // sample_rate == MCU_PCM_RATE_48000
 				value = GAIN_FOR_48000;
 
-			ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_GAIN, value);
+			ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_GAIN, value);
 			if (ret != 0) {
 				dev_err(component->dev,
 					"Error sending DMIC_MCU_MESSAGE_GAIN: %d", ret);
@@ -402,7 +411,7 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		// Send message to MCU to start recording
-		ret = dmic_mcu_send_message(component, DMIC_MCU_MESSAGE_MIC_ON,
+		ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON,
 			codec_data->pending_rec);
 		if (ret != 0) {
 			dev_err(component->dev,
@@ -441,6 +450,42 @@ static struct snd_soc_dai_driver mcu_mic_soc_dai_driver = {
 	.ops = &mcu_mic_dai_ops,
 };
 
+static void on_message_received(const char *buffer, size_t length)
+{
+	struct mcu_mic_codec_data *codec_data;
+	if (length != 3 ||
+		buffer[0] != DMIC_MCU_MESSAGE_VERSION ||
+		buffer[1] != DMIC_MCU_MESSAGE_MIC_READY) {
+		return;
+	}
+
+	if(!priv_platform_device) {
+		pr_err("priv_platform_device is not ready for external access\n");
+		return;
+	}
+
+	codec_data = platform_get_drvdata(priv_platform_device);
+	if (!codec_data) {
+		dev_err(&priv_platform_device->dev, "Failed to get codec_data\n");
+		return;
+	}
+
+	mutex_lock(&codec_data->iolock);
+	if (codec_data->mic_on == DMIC_MCU_ON_ON) {
+		dev_info(&priv_platform_device->dev,
+			"Audio recording is on-going, resend parameters to restart "
+			"the recording\n");
+		dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+					(int)(codec_data->sample_rate_hz / 1000));
+		dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_GAIN, codec_data->gain);
+		dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_MIC_ON, codec_data->mic_on);
+	}
+	mutex_unlock(&codec_data->iolock);
+}
+
 static int mcu_mic_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -462,10 +507,14 @@ static int mcu_mic_probe(struct platform_device *pdev)
 
 	mutex_init(&codec_data->iolock);
 
+	priv_platform_device = pdev;
+
 	ret = devm_snd_soc_register_component(&pdev->dev,
 		&mcu_mic_soc_component_driver,
 		&mcu_mic_soc_dai_driver,
 		1);
+
+	nanohub_register_listener(NANOHUB_AUDIO_CHANNEL_ID, &on_message_received);
 
 	dev_dbg(&pdev->dev, "%s: ret: %d\n", __func__, ret);
 
@@ -474,8 +523,12 @@ static int mcu_mic_probe(struct platform_device *pdev)
 
 static int mcu_mic_remove(struct platform_device *pdev)
 {
-	struct mcu_mic_codec_data *codec_data =
-		platform_get_drvdata(pdev);
+	struct mcu_mic_codec_data *codec_data;
+	nanohub_unregister_listener(NANOHUB_AUDIO_CHANNEL_ID);
+
+	priv_platform_device = NULL;
+
+	codec_data = platform_get_drvdata(pdev);
 
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 
