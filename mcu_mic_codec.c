@@ -59,6 +59,8 @@
 // #define DMIC_MCU_MESSAGE_CHANNEL		(0x03) // <= Legacy. Not used anymore.
 #define DMIC_MCU_MESSAGE_GAIN			(0x04)
 #define DMIC_MCU_MESSAGE_MIC_READY		(0x05)
+#define DMIC_MCU_MESSAGE_ACTIVITY_STOP		(0x06)
+#define DMIC_MCU_MESSAGE_HOTWORD_STATUS		(0x07)
 
 /* Only for external static functions */
 static struct platform_device *priv_platform_device;
@@ -75,6 +77,9 @@ extern void nanohub_unregister_listener(int channel_id);
 // [sample_rate_hz]: Units of hertz
 // [gain]: 0->15 is the gainshift the MCU DMIC uses
 // [gain_user_requested]: Gain requested from tinymix control
+// [hw_enabled] 1: Hotword enabled, 0: Hotword disabled
+// [activity_stop_sent]: 1: Activity stop has been sent since last mic on.
+// 						 0: No activity stop since last mic on.
 // [pending_rec]: Pending rec. Same values as mic_on
 // [iolock]: Utilized to guarantee integrity of the data
 struct mcu_mic_codec_data {
@@ -82,6 +87,8 @@ struct mcu_mic_codec_data {
 	int sample_rate_hz;
 	int gain;
 	bool gain_user_requested;
+	bool hw_enabled;
+	bool activity_stop_sent;
 	int pending_rec;
 	struct mutex iolock;
 };
@@ -314,6 +321,91 @@ end:
 	return ret;
 }
 
+static int dmic_mcu_hw_enabled_get(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&codec_data->iolock);
+	ucontrol->value.integer.value[0] = codec_data->hw_enabled;
+	dev_info(component->dev, "%s: mcu_mic_hw_enabled: %d\n",
+		__func__, codec_data->hw_enabled);
+	mutex_unlock(&codec_data->iolock);
+
+	return 0;
+}
+
+static int dmic_mcu_hw_enabled_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+	int value = ucontrol->value.integer.value[0];
+	int ret;
+
+	dev_dbg(component->dev, "%s\n", __func__);
+
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_HOTWORD_STATUS, value);
+	if (ret != 0)
+		return ret;
+
+	mutex_lock(&codec_data->iolock);
+	codec_data->hw_enabled = value;
+	dev_info(component->dev, "%s: mcu_mc_hw_enabled: %d\n",
+		__func__, codec_data->hw_enabled);
+	mutex_unlock(&codec_data->iolock);
+
+	return 0;
+}
+
+static int dmic_mcu_activity_stop_get(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&codec_data->iolock);
+	ucontrol->value.integer.value[0] = codec_data->activity_stop_sent;
+	dev_info(component->dev, "%s: mcu_mic_activity_stop: %d\n",
+		__func__, codec_data->activity_stop_sent);
+	mutex_unlock(&codec_data->iolock);
+
+	return 0;
+}
+
+static int dmic_mcu_activity_stop_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+	int ret;
+
+	dev_dbg(component->dev, "%s\n", __func__);
+
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_ACTIVITY_STOP, 1);
+	if (ret != 0)
+		return ret;
+
+	// Set the flag that ActivityStop has been sent since flag was cleared last time
+	mutex_lock(&codec_data->iolock);
+	codec_data->activity_stop_sent = true;
+	dev_info(component->dev, "%s: mcu_mic_activity_stop: %d\n",
+		__func__, codec_data->activity_stop_sent);
+	mutex_unlock(&codec_data->iolock);
+
+	return 0;
+}
+
+
 static const struct snd_kcontrol_new mcu_snd_controls[] = {
 	// Defines a property DMIC_MCU On.
 	// It can be switched in console for example using tinyalsa:
@@ -324,6 +416,10 @@ static const struct snd_kcontrol_new mcu_snd_controls[] = {
 		dmic_mcu_sample_rate_get, dmic_mcu_sample_rate_put),
 	SOC_SINGLE_EXT("DMIC_MCU Input Gain", SND_SOC_NOPM, 0, MIC_MAX_GAIN, 0,
 		dmic_mcu_input_gain_get, dmic_mcu_input_gain_put),
+	SOC_SINGLE_EXT("DMIC_MCU HW Enabled", SND_SOC_NOPM, 0, 1, 0,
+		dmic_mcu_hw_enabled_get, dmic_mcu_hw_enabled_put),
+	SOC_SINGLE_EXT("DMIC_MCU Activity Stop", SND_SOC_NOPM, 0, 1, 0,
+		dmic_mcu_activity_stop_get, dmic_mcu_activity_stop_put),
 };
 
 static int mcu_codec_probe(struct snd_soc_component *component)
@@ -420,6 +516,9 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 			goto end;
 		}
 		codec_data->mic_on = codec_data->pending_rec;
+
+		// Clear Activity Stop status since DMIC_MCU_ON_ON has been applied
+		codec_data->activity_stop_sent = false;
 	} else {
 		dev_err(component->dev, "Called without calling 'DMIC_MCU On' first");
 		ret = -EINVAL;
@@ -429,6 +528,7 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 end:
 	codec_data->gain_user_requested = false;
 	codec_data->pending_rec = DMIC_MCU_ON_OFF;
+
 	mutex_unlock(&codec_data->iolock);
 
 	return ret;
@@ -471,7 +571,8 @@ static void on_message_received(const char *buffer, size_t length)
 	}
 
 	mutex_lock(&codec_data->iolock);
-	if (codec_data->mic_on == DMIC_MCU_ON_ON) {
+	if ((codec_data->mic_on == DMIC_MCU_ON_ON) &&
+		(!codec_data->activity_stop_sent)) {
 		dev_info(&priv_platform_device->dev,
 			"Audio recording is on-going, resend parameters to restart "
 			"the recording\n");
@@ -482,6 +583,13 @@ static void on_message_received(const char *buffer, size_t length)
 					DMIC_MCU_MESSAGE_GAIN, codec_data->gain);
 		dmic_mcu_send_message(&priv_platform_device->dev,
 					DMIC_MCU_MESSAGE_MIC_ON, codec_data->mic_on);
+	}
+	if (codec_data->hw_enabled) {
+		dev_info(&priv_platform_device->dev,
+			"Resend DSP Hotword enable notification\n");
+		dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_HOTWORD_STATUS,
+					(int)(codec_data->hw_enabled));
 	}
 	mutex_unlock(&codec_data->iolock);
 }
@@ -502,6 +610,8 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	codec_data->mic_on = DMIC_MCU_ON_OFF;
 	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
 	codec_data->gain = MIC_DEFAULT_GAIN;
+	codec_data->activity_stop_sent = false;
+	codec_data->hw_enabled = false;
 
 	platform_set_drvdata(pdev, codec_data);
 
