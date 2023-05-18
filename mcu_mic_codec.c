@@ -312,6 +312,11 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 
 	codec_data->mic_on = value;
 
+	if (value == DMIC_MCU_ON_ON) {
+		// Clear Activity Stop status since DMIC_MCU_ON_ON has been applied
+		codec_data->activity_stop_sent = false;
+	}
+
 	dev_info(component->dev, "%s: new mcu_mic_on: %d\n",
 		__func__, codec_data->mic_on);
 
