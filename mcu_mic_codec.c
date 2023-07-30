@@ -100,6 +100,8 @@ struct mcu_mic_codec_data {
 enum dmic_mcu_on {
 	DMIC_MCU_ON_OFF,
 	DMIC_MCU_ON_ON,
+	DMIC_MCU_ON_FORCE_OFF,
+	DMIC_MCU_ON_FORCE_ON,
 
 	DMIC_MCU_ON_OFF_CONDITIONAL = 10,
 	DMIC_MCU_ON_ON_CONDITIONAL = 11,
@@ -284,10 +286,20 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	int value = ucontrol->value.integer.value[0];
 	int ret = 0;
 	int conditionalized_value;
+	bool value_forced = false;
 
 	dev_dbg(component->dev, "%s\n", __func__);
 
 	mutex_lock(&codec_data->iolock);
+
+	// Check if this is a DSP hotword related request
+	if (value == DMIC_MCU_ON_FORCE_OFF) {
+		value = DMIC_MCU_ON_OFF;
+		value_forced = true;
+	} else if (value == DMIC_MCU_ON_FORCE_ON) {
+		value = DMIC_MCU_ON_ON;
+		value_forced = true;
+	}
 
 	if (value != DMIC_MCU_ON_OFF &&
 		value != DMIC_MCU_ON_ON &&
@@ -328,6 +340,9 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		dev_err(component->dev,
 			"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
 		ret = -EIO;
+		// Set codec_data->mic_on anyways if this is a DSP hotword request
+		if (value_forced)
+			codec_data->mic_on = value;
 		goto end;
 	}
 
