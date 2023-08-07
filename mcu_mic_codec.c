@@ -110,23 +110,33 @@ enum dmic_mcu_on {
 	DMIC_MCU_ON_FAKE_REC = 255,
 };
 
+#define ERROR_NACK	-1 // Need to match nanohub/comms.h
+#define MAX_NACK_RETRY	5
 static int dmic_mcu_send_message(struct device *dev,
 				 char mcu_message_id, int data)
 {
 	char buffer[3];
 	ssize_t bytes;
+	int retry_nack = 0;
 
 	buffer[0] = DMIC_MCU_MESSAGE_VERSION;	// version
 	buffer[1] = mcu_message_id;		// message identifier
 	buffer[2] = (char)data;
 
-	bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
-				     sizeof(buffer));
+	do {
+		if (retry_nack)
+			dev_warn(dev, "ERROR_NACK, retry: %d\n", retry_nack);
+
+		bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
+					sizeof(buffer));
+	} while ((bytes == ERROR_NACK) && (retry_nack++ < MAX_NACK_RETRY));
+
 	if (bytes != sizeof(buffer)) {
 		dev_err(dev, "Bytes sent expected = %zd, actual = %zd\n",
 			sizeof(buffer), bytes);
 		return -EIO;
 	}
+
 	return 0;
 }
 
