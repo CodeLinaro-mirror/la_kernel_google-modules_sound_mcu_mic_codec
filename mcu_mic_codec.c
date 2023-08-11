@@ -105,6 +105,7 @@ enum dmic_mcu_on {
 
 	DMIC_MCU_ON_OFF_CONDITIONAL = 10,
 	DMIC_MCU_ON_ON_CONDITIONAL = 11,
+	DMIC_MCU_ON_AND_TOGGLE_ADSP,
 
 	DMIC_MCU_ON_SAWTOOTH_REC = 254,
 	DMIC_MCU_ON_FAKE_REC = 255,
@@ -342,6 +343,8 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		conditionalized_value = DMIC_MCU_ON_ON_CONDITIONAL;
 	else if (codec_data->screen_off_dsp_hw_on && (value == DMIC_MCU_ON_OFF))
 		conditionalized_value = DMIC_MCU_ON_OFF_CONDITIONAL;
+	else if (value_forced && (value == DMIC_MCU_ON_ON))
+		conditionalized_value = DMIC_MCU_ON_AND_TOGGLE_ADSP;
 	else
 		conditionalized_value = value;
 
