@@ -105,28 +105,39 @@ enum dmic_mcu_on {
 
 	DMIC_MCU_ON_OFF_CONDITIONAL = 10,
 	DMIC_MCU_ON_ON_CONDITIONAL = 11,
+	DMIC_MCU_ON_AND_TOGGLE_ADSP,
 
 	DMIC_MCU_ON_SAWTOOTH_REC = 254,
 	DMIC_MCU_ON_FAKE_REC = 255,
 };
 
+#define ERROR_NACK	-1 // Need to match nanohub/comms.h
+#define MAX_NACK_RETRY	5
 static int dmic_mcu_send_message(struct device *dev,
 				 char mcu_message_id, int data)
 {
 	char buffer[3];
 	ssize_t bytes;
+	int retry_nack = 0;
 
 	buffer[0] = DMIC_MCU_MESSAGE_VERSION;	// version
 	buffer[1] = mcu_message_id;		// message identifier
 	buffer[2] = (char)data;
 
-	bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
-				     sizeof(buffer));
+	do {
+		if (retry_nack)
+			dev_warn(dev, "ERROR_NACK, retry: %d\n", retry_nack);
+
+		bytes = nanohub_send_message(NANOHUB_AUDIO_CHANNEL_ID, buffer,
+					sizeof(buffer));
+	} while ((bytes == ERROR_NACK) && (retry_nack++ < MAX_NACK_RETRY));
+
 	if (bytes != sizeof(buffer)) {
 		dev_err(dev, "Bytes sent expected = %zd, actual = %zd\n",
 			sizeof(buffer), bytes);
 		return -EIO;
 	}
+
 	return 0;
 }
 
@@ -332,6 +343,8 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		conditionalized_value = DMIC_MCU_ON_ON_CONDITIONAL;
 	else if (codec_data->screen_off_dsp_hw_on && (value == DMIC_MCU_ON_OFF))
 		conditionalized_value = DMIC_MCU_ON_OFF_CONDITIONAL;
+	else if (value_forced && (value == DMIC_MCU_ON_ON))
+		conditionalized_value = DMIC_MCU_ON_AND_TOGGLE_ADSP;
 	else
 		conditionalized_value = value;
 
