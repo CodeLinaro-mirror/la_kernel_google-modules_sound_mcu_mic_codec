@@ -60,6 +60,7 @@
 #define DMIC_MCU_MESSAGE_GAIN			(0x04)
 #define DMIC_MCU_MESSAGE_MIC_READY		(0x05)
 #define DMIC_MCU_MESSAGE_HOTWORD_STATUS		(0x06)
+#define DMIC_MCU_MESSAGE_RTT_STATUS		(0x07)
 
 /* Only for external static functions */
 static struct platform_device *priv_platform_device;
@@ -82,6 +83,7 @@ extern void nanohub_unregister_listener(int channel_id);
 // [gain]: 0->15 is the gainshift the MCU DMIC uses
 // [gain_user_requested]: Gain requested from tinymix control
 // [hw_enabled] 1: Hotword enabled, 0: Hotword disabled
+// [rtt_enabled] 1: Raise-to-Talk enabled, 0: Raise-to-Talk disabled
 // [screen_off_dsp_hw_on]: 1: Screen if off and DSP HW is the only mic user.
 //			   0: One if the condition above is not true.
 // [pending_rec]: Pending rec. Same values as mic_on
@@ -92,6 +94,7 @@ struct mcu_mic_codec_data {
 	int gain;
 	bool gain_user_requested;
 	bool hw_enabled;
+	bool rtt_enabled;
 	bool screen_off_dsp_hw_on;
 	int pending_rec;
 	struct mutex iolock;
@@ -418,6 +421,54 @@ static int dmic_mcu_hw_enabled_put(struct snd_kcontrol *kcontrol,
 	return ret;
 }
 
+static int dmic_mcu_rtt_enabled_get(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&codec_data->iolock);
+	ucontrol->value.integer.value[0] = codec_data->rtt_enabled;
+	dev_info(component->dev, "%s: mcu_mic_rtt_enabled: %d\n",
+		__func__, codec_data->rtt_enabled);
+	mutex_unlock(&codec_data->iolock);
+
+	return 0;
+}
+
+static int dmic_mcu_rtt_enabled_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct mcu_mic_codec_data *codec_data =
+		snd_soc_component_get_drvdata(component);
+	int value = ucontrol->value.integer.value[0];
+	int ret = 0;
+
+	dev_dbg(component->dev, "%s\n", __func__);
+
+	// Save RTT Enable Status regardless if actual send to MCU succeed or
+	// not.  Reasoning is this saved flag is only used to notify MCU if MCU
+	// crashes, and we want to use the framework's intended state in restoring
+	// MCU after the crash.
+	mutex_lock(&codec_data->iolock);
+	codec_data->rtt_enabled = value;
+	dev_info(component->dev, "%s: mcu_mic_rtt_enabled: %d\n",
+		__func__, codec_data->rtt_enabled);
+	mutex_unlock(&codec_data->iolock);
+
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_RTT_STATUS, value);
+	if (ret != 0) {
+		dev_err(component->dev,
+			"Error sending DMIC_MCU_MESSAGE_RTT_STATUS: %d", ret);
+		ret = -EIO;
+	}
+	return ret;
+}
+
 static int dmic_mcu_screen_off_dsp_hw_on_get(struct snd_kcontrol *kcontrol,
 				    struct snd_ctl_elem_value *ucontrol)
 {
@@ -469,6 +520,8 @@ static const struct snd_kcontrol_new mcu_snd_controls[] = {
 		dmic_mcu_hw_enabled_get, dmic_mcu_hw_enabled_put),
 	SOC_SINGLE_EXT("DMIC_MCU Screen off DSP HW on", SND_SOC_NOPM, 0, 1, 0,
 		dmic_mcu_screen_off_dsp_hw_on_get, dmic_mcu_screen_off_dsp_hw_on_put),
+	SOC_SINGLE_EXT("DMIC_MCU RTT Enabled", SND_SOC_NOPM, 0, 1, 0,
+		dmic_mcu_rtt_enabled_get, dmic_mcu_rtt_enabled_put),
 };
 
 static int mcu_codec_probe(struct snd_soc_component *component)
@@ -633,13 +686,20 @@ static void on_message_received(const char *buffer, size_t length)
 	}
 
 	mutex_lock(&codec_data->iolock);
-	// hw_enabled needs to be sent first
+	// hw_enabled and rtt_enabled need to be sent first
 	if (codec_data->hw_enabled) {
 		dev_info(&priv_platform_device->dev,
 			"Resend DSP Hotword enable notification\n");
 		dmic_mcu_send_message(&priv_platform_device->dev,
 			DMIC_MCU_MESSAGE_HOTWORD_STATUS,
 			(int)(codec_data->hw_enabled));
+	}
+	if (codec_data->rtt_enabled) {
+		dev_info(&priv_platform_device->dev,
+			"Resend RTT Hotword enable notification\n");
+		dmic_mcu_send_message(&priv_platform_device->dev,
+			DMIC_MCU_MESSAGE_RTT_STATUS,
+			(int)(codec_data->rtt_enabled));
 	}
 	if (codec_data->mic_on == DMIC_MCU_ON_ON) {
 		dev_info(&priv_platform_device->dev,
@@ -678,6 +738,7 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
 	codec_data->gain = MIC_DEFAULT_GAIN;
 	codec_data->hw_enabled = false;
+	codec_data->rtt_enabled = false;
 	codec_data->screen_off_dsp_hw_on = false;
 
 	platform_set_drvdata(pdev, codec_data);
