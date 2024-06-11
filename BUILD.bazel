@@ -2,25 +2,22 @@
 
 load(
     "//build/kernel/kleaf:kernel.bzl",
-    "kernel_module",
+    "ddk_module",
 )
 
-kernel_module(
+ddk_module(
     name = "mcu_mic_codec",
     srcs = glob([
-        "**/*.c",
-    ]) + [
-        "Kbuild",
-        "//private/google-modules/nanohub:nanohub_headers",
-    ],
-    outs = [
-        "mcu_mic_codec.ko",
-    ],
+        "*.c",
+    ]),
+    out = "mcu_mic_codec.ko",
+    kconfig = "Kconfig",
     kernel_build = "//private/google-modules/soc/msm:msm_kernel_build",
     visibility = [
         "//private/devices/google:__subpackages__",
     ],
     deps = [
         "//private/google-modules/nanohub",
+        "//private/msm-google:all_headers",
     ],
 )
