@@ -87,6 +87,7 @@ extern void nanohub_unregister_listener(int channel_id);
 // [screen_off_dsp_hw_on]: 1: Screen if off and DSP HW is the only mic user.
 //			   0: One if the condition above is not true.
 // [pending_rec]: Pending rec. Same values as mic_on
+// [waiting_for_freq]: 0: Valid sampling rate at MCU reboot, 1: No valid rate yet
 // [iolock]: Utilized to guarantee integrity of the data
 struct mcu_mic_codec_data {
 	int mic_on;
@@ -97,6 +98,7 @@ struct mcu_mic_codec_data {
 	bool rtt_enabled;
 	bool screen_off_dsp_hw_on;
 	int pending_rec;
+	bool waiting_for_freq;
 	struct mutex iolock;
 };
 
@@ -260,6 +262,25 @@ static int dmic_mcu_sample_rate_put(struct snd_kcontrol *kcontrol,
 	if (ret != 0)
 		return ret;
 
+	// If waiting_for_freq == true, it means we did not have yet a valid frequency to
+	// share and restart the mic when the MCU rebooted after a crash. Now that we do,
+	// we proceed with restarting the mic on the MCU side.
+	if (codec_data->waiting_for_freq) {
+		codec_data->waiting_for_freq = false;
+		dev_info(&priv_platform_device->dev,
+			"Audio recording is on-going, resend parameters to restart "
+			"the recording AFTER receiving a valid sampling rate.\n");
+		dmic_mcu_send_message(&priv_platform_device->dev,
+			DMIC_MCU_MESSAGE_GAIN, codec_data->gain);
+		if (codec_data->screen_off_dsp_hw_on) {
+			dmic_mcu_send_message(&priv_platform_device->dev,
+				DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON_CONDITIONAL);
+		} else {
+			dmic_mcu_send_message(&priv_platform_device->dev,
+				DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON);
+		}
+	}
+
 	mutex_lock(&codec_data->iolock);
 	codec_data->sample_rate_hz = value;
 	dev_info(component->dev, "%s: new mcu_mic_sample_rate: %u\n",
@@ -351,6 +372,7 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	else
 		conditionalized_value = value;
 
+	codec_data->waiting_for_freq = false; // Clear whether DMIC_MCU_MESSAGE_MIC_ON fails or succeeds.
 	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON, conditionalized_value);
 	if (ret != 0) {
 		dev_err(component->dev,
@@ -625,6 +647,7 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 		else
 			conditionalized_value = codec_data->pending_rec;
 
+		codec_data->waiting_for_freq = false; // Clear whether DMIC_MCU_MESSAGE_MIC_ON fails or succeeds.
 		// Send message to MCU to start recording
 		ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON,
 			conditionalized_value);
@@ -702,20 +725,27 @@ static void on_message_received(const char *buffer, size_t length)
 			(int)(codec_data->rtt_enabled));
 	}
 	if (codec_data->mic_on == DMIC_MCU_ON_ON) {
-		dev_info(&priv_platform_device->dev,
-			"Audio recording is on-going, resend parameters to restart "
-			"the recording\n");
-		dmic_mcu_send_message(&priv_platform_device->dev,
-			DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
-			(int)(codec_data->sample_rate_hz / 1000));
-		dmic_mcu_send_message(&priv_platform_device->dev,
-			DMIC_MCU_MESSAGE_GAIN, codec_data->gain);
-		if (codec_data->screen_off_dsp_hw_on) {
-			dmic_mcu_send_message(&priv_platform_device->dev,
-				DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON_CONDITIONAL);
+		if (!codec_data->sample_rate_hz) {
+			dev_info(&priv_platform_device->dev,
+				"Sampling rate is getting updated. Delay restarting audio.\n");
+			codec_data->waiting_for_freq = true;
 		} else {
+			dev_info(&priv_platform_device->dev,
+				"Audio recording is on-going, resend parameters to restart "
+				"the recording\n");
 			dmic_mcu_send_message(&priv_platform_device->dev,
-				DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON);
+				DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+				(int)(codec_data->sample_rate_hz / 1000));
+			dmic_mcu_send_message(&priv_platform_device->dev,
+				DMIC_MCU_MESSAGE_GAIN, codec_data->gain);
+			codec_data->waiting_for_freq = false;
+			if (codec_data->screen_off_dsp_hw_on) {
+				dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON_CONDITIONAL);
+			} else {
+				dmic_mcu_send_message(&priv_platform_device->dev,
+					DMIC_MCU_MESSAGE_MIC_ON, DMIC_MCU_ON_ON);
+			}
 		}
 	}
 	mutex_unlock(&codec_data->iolock);
@@ -737,9 +767,12 @@ static int mcu_mic_probe(struct platform_device *pdev)
 	codec_data->mic_on = DMIC_MCU_ON_OFF;
 	codec_data->sample_rate_hz = MIC_DEFAULT_SAMPLE_RATE;
 	codec_data->gain = MIC_DEFAULT_GAIN;
+	codec_data->gain_user_requested = false;
 	codec_data->hw_enabled = false;
 	codec_data->rtt_enabled = false;
 	codec_data->screen_off_dsp_hw_on = false;
+	codec_data->pending_rec = DMIC_MCU_ON_OFF;
+	codec_data->waiting_for_freq = false;
 
 	platform_set_drvdata(pdev, codec_data);
 
