@@ -112,6 +112,9 @@ enum dmic_mcu_on {
 	DMIC_MCU_ON_ON_CONDITIONAL = 11,
 	DMIC_MCU_ON_AND_TOGGLE_ADSP,
 
+	DMIC_MCU_ON_RTT_AP_OFF = 20,
+	DMIC_MCU_ON_RTT_AP_ON = 21,
+
 	DMIC_MCU_ON_SAWTOOTH_REC = 254,
 	DMIC_MCU_ON_FAKE_REC = 255,
 };
@@ -338,12 +341,14 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 
 	if (value != DMIC_MCU_ON_OFF &&
 		value != DMIC_MCU_ON_ON &&
+		value != DMIC_MCU_ON_RTT_AP_OFF &&
+		value != DMIC_MCU_ON_RTT_AP_ON &&
 		value != DMIC_MCU_ON_FAKE_REC &&
 		value != DMIC_MCU_ON_SAWTOOTH_REC) {
 		dev_err(component->dev,
-			"Invalid value: %d, it must be %d, %d, %d, or %d.\n", value,
+			"Invalid value: %d, it must be %d, %d, %d, %d, %d, or %d.\n", value,
 			DMIC_MCU_ON_OFF, DMIC_MCU_ON_ON, DMIC_MCU_ON_SAWTOOTH_REC,
-			DMIC_MCU_ON_FAKE_REC);
+			DMIC_MCU_ON_FAKE_REC, DMIC_MCU_ON_RTT_AP_OFF, DMIC_MCU_ON_RTT_AP_ON);
 		ret = -EINVAL;
 		goto end;
 	} else if ((value == DMIC_MCU_ON_ON || value == DMIC_MCU_ON_FAKE_REC ||
@@ -369,6 +374,15 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 		conditionalized_value = DMIC_MCU_ON_OFF_CONDITIONAL;
 	else if (value_forced && (value == DMIC_MCU_ON_ON))
 		conditionalized_value = DMIC_MCU_ON_AND_TOGGLE_ADSP;
+	// Save as regular Mic ON/OFF for RTT on/off
+	else if (value == DMIC_MCU_ON_RTT_AP_OFF) {
+		conditionalized_value = value;
+		value = DMIC_MCU_ON_OFF;
+	}
+	else if (value == DMIC_MCU_ON_RTT_AP_ON) {
+		conditionalized_value = value;
+		value = DMIC_MCU_ON_ON;
+	}
 	else
 		conditionalized_value = value;
 
