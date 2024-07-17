@@ -601,81 +601,83 @@ static int mcu_mic_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	// Double checking there is indeed a pending recording going on
-	if (codec_data->pending_rec) {
-		// Double check the requested sampling rate is a valid one.
-		if (sample_rate != MCU_PCM_RATE_8000
-			&& sample_rate != MCU_PCM_RATE_16000
-			&& sample_rate != MCU_PCM_RATE_48000) {
-			dev_err(component->dev,
-				"Invalid Sample Rate: %u. (Valid rates: %d, %d, %d Hz)\n",
-				sample_rate, MCU_PCM_RATE_8000, MCU_PCM_RATE_16000,
-				MCU_PCM_RATE_48000);
-			ret = -EINVAL;
-			goto end;
-		}
-
-		dev_info(component->dev, "Sampling at: %u\n", sample_rate);
-
-		// Set MCU sampling rate with the one requested by the AP to the ADSP
-		ret = dmic_mcu_send_message(component->dev,
-			DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
-			(int)(sample_rate / 1000));
-		if (ret != 0) {
-			dev_err(component->dev,
-				"Error sending DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ: %d", ret);
-			ret = -EIO;
-			goto end;
-		}
-		codec_data->sample_rate_hz = sample_rate;
-
-		// Set MCU gain if none was requested through tinymix controls.
-		// Note that only when using tinymix/audio factory commands would the gain
-		// be set. In all other cases through regular Android operations, the gain
-		// will always be set here, not in the mixer_paths_monaco_idp_google.xml
-		if (!codec_data->gain_user_requested) {
-			int value = 0;
-			if (sample_rate == MCU_PCM_RATE_8000)
-				value = GAIN_FOR_8000;
-			else if (sample_rate == MCU_PCM_RATE_16000)
-				value = GAIN_FOR_16000;
-			else // sample_rate == MCU_PCM_RATE_48000
-				value = GAIN_FOR_48000;
-
-			ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_GAIN, value);
-			if (ret != 0) {
-				dev_err(component->dev,
-					"Error sending DMIC_MCU_MESSAGE_GAIN: %d", ret);
-				ret = -EIO;
-				goto end;
-			}
-			codec_data->gain = value;
-		}
-
-		// Update to conditional ON/OFF in case of screen off AND DSP HW only
-		if (codec_data->screen_off_dsp_hw_on &&
-			(codec_data->pending_rec == DMIC_MCU_ON_ON))
-			conditionalized_value = DMIC_MCU_ON_ON_CONDITIONAL;
-		else if (codec_data->screen_off_dsp_hw_on &&
-			(codec_data->pending_rec == DMIC_MCU_ON_OFF))
-			conditionalized_value = DMIC_MCU_ON_OFF_CONDITIONAL;
-		else
-			conditionalized_value = codec_data->pending_rec;
-
-		codec_data->waiting_for_freq = false; // Clear whether DMIC_MCU_MESSAGE_MIC_ON fails or succeeds.
-		// Send message to MCU to start recording
-		ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON,
-			conditionalized_value);
-		if (ret != 0) {
-			dev_err(component->dev,
-				"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
-			ret = -EIO;
-			goto end;
-		}
-		codec_data->mic_on = codec_data->pending_rec;
-	} else {
-		dev_err(component->dev, "Called without calling 'DMIC_MCU On' first");
-		ret = -EINVAL;
+	if (!codec_data->pending_rec) {
+		// Ideally this should not happen, but if it does simply warn rather
+		// than error out.
+		dev_warn(component->dev, "Called without calling 'DMIC_MCU On' first");
+		codec_data->pending_rec = DMIC_MCU_ON_ON;
 	}
+
+	// Double check the requested sampling rate is a valid one.
+	if (sample_rate != MCU_PCM_RATE_8000
+		&& sample_rate != MCU_PCM_RATE_16000
+		&& sample_rate != MCU_PCM_RATE_48000) {
+		dev_err(component->dev,
+			"Invalid Sample Rate: %u. (Valid rates: %d, %d, %d Hz)\n",
+			sample_rate, MCU_PCM_RATE_8000, MCU_PCM_RATE_16000,
+			MCU_PCM_RATE_48000);
+		ret = -EINVAL;
+		goto end;
+	}
+
+	dev_info(component->dev, "Sampling at: %u\n", sample_rate);
+
+	// Set MCU sampling rate with the one requested by the AP to the ADSP
+	ret = dmic_mcu_send_message(component->dev,
+		DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ,
+		(int)(sample_rate / 1000));
+	if (ret != 0) {
+		dev_err(component->dev,
+			"Error sending DMIC_MCU_MESSAGE_SAMPLE_RATE_KHZ: %d", ret);
+		ret = -EIO;
+		goto end;
+	}
+	codec_data->sample_rate_hz = sample_rate;
+
+	// Set MCU gain if none was requested through tinymix controls.
+	// Note that only when using tinymix/audio factory commands would the gain
+	// be set. In all other cases through regular Android operations, the gain
+	// will always be set here, not in the mixer_paths_monaco_idp_google.xml
+	if (!codec_data->gain_user_requested) {
+		int value = 0;
+		if (sample_rate == MCU_PCM_RATE_8000)
+			value = GAIN_FOR_8000;
+		else if (sample_rate == MCU_PCM_RATE_16000)
+			value = GAIN_FOR_16000;
+		else // sample_rate == MCU_PCM_RATE_48000
+			value = GAIN_FOR_48000;
+
+		ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_GAIN, value);
+		if (ret != 0) {
+			dev_err(component->dev,
+				"Error sending DMIC_MCU_MESSAGE_GAIN: %d", ret);
+			ret = -EIO;
+			goto end;
+		}
+		codec_data->gain = value;
+	}
+
+	// Update to conditional ON/OFF in case of screen off AND DSP HW only
+	if (codec_data->screen_off_dsp_hw_on &&
+		(codec_data->pending_rec == DMIC_MCU_ON_ON))
+		conditionalized_value = DMIC_MCU_ON_ON_CONDITIONAL;
+	else if (codec_data->screen_off_dsp_hw_on &&
+		(codec_data->pending_rec == DMIC_MCU_ON_OFF))
+		conditionalized_value = DMIC_MCU_ON_OFF_CONDITIONAL;
+	else
+		conditionalized_value = codec_data->pending_rec;
+
+	codec_data->waiting_for_freq = false; // Clear whether DMIC_MCU_MESSAGE_MIC_ON fails or succeeds.
+	// Send message to MCU to start recording
+	ret = dmic_mcu_send_message(component->dev, DMIC_MCU_MESSAGE_MIC_ON,
+		conditionalized_value);
+	if (ret != 0) {
+		dev_err(component->dev,
+			"Error sending DMIC_MCU_MESSAGE_MIC_ON: %d", ret);
+		ret = -EIO;
+		goto end;
+	}
+	codec_data->mic_on = codec_data->pending_rec;
 
 end:
 	codec_data->gain_user_requested = false;
