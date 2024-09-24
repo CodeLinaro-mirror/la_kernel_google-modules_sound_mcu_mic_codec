@@ -377,7 +377,15 @@ static int dmic_mcu_on_put(struct snd_kcontrol *kcontrol,
 	// Save as regular Mic ON/OFF for RTT on/off
 	else if (value == DMIC_MCU_ON_RTT_AP_OFF) {
 		conditionalized_value = value;
-		value = DMIC_MCU_ON_OFF;
+		// If hotword enabled, do not modify mic state due to RTT AP user Off
+		// But if hotword not enabled, turn mic off when RTT AP user is off
+		dev_info(component->dev, "%s: AP User Off, codec_data->hw_enabled: %d\n",
+			__func__, codec_data->hw_enabled);
+		if (codec_data->hw_enabled) {
+			value = codec_data->mic_on;
+		} else {
+			value = DMIC_MCU_ON_OFF;
+		}
 	}
 	else if (value == DMIC_MCU_ON_RTT_AP_ON) {
 		conditionalized_value = value;
